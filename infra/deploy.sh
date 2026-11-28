@@ -63,10 +63,25 @@ az storage container create \
 
 echo "==> container apps environment: ${ENVIRONMENT_NAME}"
 if ! az containerapp env show --name "${ENVIRONMENT_NAME}" --resource-group "${RESOURCE_GROUP}" --output none 2>/dev/null; then
+  ENV_ARGS=()
+  if [[ "${NETWORK_MODE}" == "vnet" ]]; then
+    # A VNet cannot be attached to an existing environment, and UDR-based
+    # egress control needs the workload-profiles environment type. The subnet
+    # (with its route table) comes from ./infra/network-up.sh.
+    SUBNET_ID="$(az network vnet subnet show \
+      --resource-group "${RESOURCE_GROUP}" --vnet-name "${VNET_NAME}" \
+      --name "${ACA_SUBNET_NAME}" --query id --output tsv 2>/dev/null)" || {
+      echo "error: subnet ${ACA_SUBNET_NAME} not found. Run ./infra/network-up.sh first." >&2
+      exit 1
+    }
+    ENV_ARGS+=(--infrastructure-subnet-resource-id "${SUBNET_ID}" --enable-workload-profiles true)
+    echo "    (VNet mode: subnet ${ACA_SUBNET_NAME}, outbound via firewall)"
+  fi
   az containerapp env create \
     --name "${ENVIRONMENT_NAME}" \
     --resource-group "${RESOURCE_GROUP}" \
     --location "${LOCATION}" \
+    "${ENV_ARGS[@]+"${ENV_ARGS[@]}"}" \
     --output none
 fi
 

@@ -22,8 +22,16 @@ fi
 : "${NAME_SUFFIX:=$(whoami | tr -cd 'a-z0-9' | cut -c1-8)}"
 : "${RESOURCE_GROUP:=rg-agent-skill-${NAME_SUFFIX}}"
 : "${ACR_NAME:=acragentskill${NAME_SUFFIX}}"
-: "${ENVIRONMENT_NAME:=cae-agent-skill-${NAME_SUFFIX}}"
-: "${JOB_NAME:=job-code-review}"
+# NETWORK_MODE=open (default) uses the plain environment. NETWORK_MODE=vnet uses
+# a second environment inside our own VNet whose outbound traffic is forced
+# through Azure Firewall (see network-up.sh). The two modes get separate
+# environment and job names so they coexist in one resource group, sharing the
+# registry and storage account.
+: "${NETWORK_MODE:=open}"
+MODE_SUFFIX=""
+[[ "${NETWORK_MODE}" == "vnet" ]] && MODE_SUFFIX="-vnet"
+: "${ENVIRONMENT_NAME:=cae-agent-skill${MODE_SUFFIX}-${NAME_SUFFIX}}"
+: "${JOB_NAME:=job-code-review${MODE_SUFFIX}}"
 : "${IMAGE_NAME:=code-review-agent}"
 : "${IMAGE_TAG:=latest}"
 
@@ -49,6 +57,36 @@ fi
 # alphanumerics, so trim NAME_SUFFIX tighter than the ACR name needs.
 : "${STORAGE_ACCOUNT_NAME:=stagentskill$(echo "${NAME_SUFFIX}" | cut -c1-8)}"
 : "${BLOB_CONTAINER:=reports}"
+
+# --- Network (only used by NETWORK_MODE=vnet) ---------------------------------
+: "${VNET_NAME:=vnet-agent-skill}"
+: "${VNET_CIDR:=10.0.0.0/16}"
+: "${ACA_SUBNET_NAME:=snet-aca}"
+: "${ACA_SUBNET_CIDR:=10.0.0.0/23}"
+# Azure requires this exact subnet name for the firewall; /26 is the minimum.
+: "${FW_SUBNET_CIDR:=10.0.2.0/26}"
+: "${FW_NAME:=fw-agent-skill}"
+: "${FW_POLICY_NAME:=fwp-agent-skill}"
+: "${FW_PIP_NAME:=pip-fw-agent-skill}"
+: "${ROUTE_TABLE_NAME:=rt-agent-skill}"
+: "${FW_LOG_WORKSPACE:=log-fw-agent-skill-${NAME_SUFFIX}}"
+
+# --- HTTP API (Azure Functions; see api-deploy.sh) ------------------------------
+# Globally unique (it becomes <name>.azurewebsites.net), hence the suffix.
+: "${FUNCTION_APP_NAME:=func-explain-code-${NAME_SUFFIX}}"
+# Comma-separated IPs/CIDRs allowed to call the API (a bare IP means /32).
+# Required by api-deploy.sh / api-ip.sh; also accepted as arguments to them.
+: "${ALLOWED_IPS:=}"
+
+# `az functionapp show` returns null for defaultHostName on Flex Consumption
+# apps, while `list` returns it, so look the host up through `list`.
+function_host() {
+  local host
+  host="$(az functionapp list --resource-group "${RESOURCE_GROUP}" \
+    --query "[?name=='${FUNCTION_APP_NAME}'].defaultHostName | [0]" --output tsv)"
+  [[ -n "${host}" ]] || { echo "error: no host name for ${FUNCTION_APP_NAME} (not created yet?)" >&2; return 1; }
+  echo "${host}"
+}
 
 IMAGE="${ACR_NAME}.azurecr.io/${IMAGE_NAME}:${IMAGE_TAG}"
 
@@ -76,7 +114,7 @@ require_api_key() {
 # Registering is a one-time, non-destructive, subscription-wide operation —
 # safe to run on every deploy; already-registered namespaces return instantly.
 require_providers() {
-  local providers=(Microsoft.App Microsoft.OperationalInsights Microsoft.ContainerRegistry Microsoft.Storage)
+  local providers=(Microsoft.App Microsoft.OperationalInsights Microsoft.ContainerRegistry Microsoft.Storage Microsoft.Network Microsoft.Insights Microsoft.Web)
   local pending=()
 
   for ns in "${providers[@]}"; do

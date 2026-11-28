@@ -18,25 +18,28 @@ if [[ -z "${EXECUTION}" ]]; then
   echo "==> latest execution: ${EXECUTION}" >&2
 fi
 
-# Log ingestion into the environment's Log Analytics workspace lags the
-# execution by roughly 30-60 seconds; an empty result usually just means
-# "too early", not "no output".
-if ! az containerapp job logs show \
-  --name "${JOB_NAME}" \
+# `az containerapp job logs show` only works while a replica exists ("No
+# replicas found for execution" once the run has finished), so read the console
+# logs straight from the environment's Log Analytics workspace instead.
+# Ingestion lags the execution by roughly 30-60 seconds; an empty result
+# usually just means "too early", not "no output".
+WORKSPACE_ID="$(az containerapp env show \
+  --name "${ENVIRONMENT_NAME}" \
   --resource-group "${RESOURCE_GROUP}" \
-  --container "${JOB_NAME}" \
-  --execution "${EXECUTION}" \
-  --tail 500 \
-  --format text
-then
-  cat >&2 <<EOF
+  --query properties.appLogsConfiguration.logAnalyticsConfiguration.customerId \
+  --output tsv)"
 
-Could not fetch logs via the CLI. Either the logs have not been ingested yet
-(wait ~60s and retry), or your az containerapp extension is too old for
-'job logs show' — run 'az extension update --name containerapp'.
-
-You can also read them in the portal:
-  Resource group ${RESOURCE_GROUP} > ${JOB_NAME} > Execution history > ${EXECUTION}
-EOF
+# Log_s is one console line per row. Lines written in the same instant share a
+# timestamp, so their order within it is not guaranteed — the full report is
+# also in Blob Storage (see the "[output] uploaded to blob" line).
+az monitor log-analytics query \
+  --workspace "${WORKSPACE_ID}" \
+  --output tsv \
+  --analytics-query "ContainerAppConsoleLogs_CL
+    | where ContainerJobName_s == '${JOB_NAME}' and ContainerGroupName_s startswith '${EXECUTION}-'
+    | order by TimeGenerated asc
+    | project Log_s" \
+  | cut -f1 | grep -v '^$' || {
+  echo "no log lines yet for ${EXECUTION} (wait ~60s and retry), or the query failed." >&2
   exit 1
-fi
+}
